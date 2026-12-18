@@ -41,6 +41,61 @@ def find_rest_slots(day_events, start_hour=8, end_hour=23, buf=30, min_rest=60):
         rests.append((cur, end_hour * 60, end_hour * 60 - cur))
     return rests
 
+def build_timetable_html(df, start_hour=8, end_hour=23):
+    days = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
+    color_map = {
+        "上課": "#D6EAF8",
+        "兼職": "#FDEBD0",
+        "作業": "#E8DAEF",
+    }
+    border_map = {
+        "上課": "#2E86C1",
+        "兼職": "#CA6F1E",
+        "作業": "#8E44AD",
+    }
+
+    # 建立每小時一格的表格
+    html = """
+    <style>
+        .timetable { width: 100%; border-collapse: collapse; font-size: 13px; text-align: center; }
+        .timetable th { background-color: #1B2631; color: white; padding: 8px; border: 1px solid #BDC3C7; }
+        .timetable td { border: 1px solid #D5D8DC; padding: 6px 4px; vertical-align: middle; min-width: 90px; height: 42px; }
+        .time-col { background-color: #F4F6F7; font-weight: bold; width: 70px; }
+        .cell-box { border-radius: 4px; padding: 2px 4px; margin: 2px 0; font-size: 12px; font-weight: 500; }
+    </style>
+    <table class="timetable">
+        <tr><th>時間</th>
+    """
+    for d in days:
+        html += f"<th>{d}</th>"
+    html += "</tr>"
+
+    for h in range(start_hour, end_hour):
+        slot_s = h * 60
+        slot_e = (h + 1) * 60
+        html += f"<tr><td class='time-col'>{h:02d}:00</td>"
+        for d in days:
+            matches = []
+            sub = df[df["星期"] == d]
+            for _, r in sub.iterrows():
+                s, e = span(r["開始"], r["結束"])
+                if s < slot_e and e > slot_s:
+                    matches.append((r["類型"], r["名稱"]))
+            if not matches:
+                html += "<td></td>"
+            elif len(matches) == 1:
+                t, name = matches[0]
+                bg = color_map.get(t, "#EAEDED")
+                bd = border_map.get(t, "#7F8C8D")
+                html += f"<td style='background-color:{bg}; border-left: 4px solid {bd};'><b>[{t}]</b><br>{name}</td>"
+            else:
+                # 時段重疊顯示紅色警告
+                items_html = "<br>".join([f"[{t}] {n}" for t, n in matches])
+                html += f"<td style='background-color:#FADBD8; border: 2px solid #E74C3C; color:#922B21;'><b>衝突</b><br>{items_html}</td>"
+        html += "</tr>"
+    html += "</table>"
+    return html
+
 time_options = [f"{h:02d}:{m:02d}" for h in range(6, 24) for m in (0, 30)]
 days_order = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
 
@@ -102,7 +157,7 @@ with st.sidebar:
 
 df = pd.DataFrame(st.session_state.schedule)
 
-tab1, tab2, tab3 = st.tabs(["精力血條與衝突預警", "自動排休息時間", "管理我的行程"])
+tab0, tab1, tab2, tab3 = st.tabs(["每週課表 / 班表", "精力血條與衝突預警", "自動排休息時間", "管理我的行程"])
 
 if df.empty:
     st.info("目前行程表是空的，請從左側選單新增你的上課或兼職時間！")
@@ -130,6 +185,11 @@ else:
                     conflicts.append(f"**{d}**：`{spans[i][2]}` 與 `{spans[j][2]}` 重疊 **{ov} 分鐘**")
 
         day_scores[d] = load_score(total_min / 60, max_run / 60, sleep, energy, carry)
+
+    with tab0:
+        st.subheader("每週上課與上班時間表")
+        st.markdown("圖例：藍色＝上課 ｜ 橘色＝兼職 ｜ 紫色＝作業 ｜ 紅色＝**時間重疊衝突**")
+        st.markdown(build_timetable_html(df, start_hour=8, end_hour=23), unsafe_allow_html=True)
 
     with tab1:
         col1, col2 = st.columns([1, 1.3])

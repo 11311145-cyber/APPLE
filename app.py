@@ -46,13 +46,14 @@ def find_rest_slots(day_events, start_hour=8, end_hour=23, buf=30, min_rest=60):
     return rests
 
 def parse_schedule_image(img: Image.Image, api_key: str):
-    """使用 Gemini 視覺辨識讀取行事曆/課表/班表圖片，回傳結構化 JSON 陣列"""
+    """模式 1：讀取直接標示時間的課表/行事曆圖片"""
     client = genai.Client(api_key=api_key)
     prompt = """
     請讀取這張行事曆、課表或班表圖片中的所有行程。
-    請嚴格只回傳 JSON 陣列格式（不要有 markdown ```json 標記或多餘文字），每個元素必須包含：
+    請嚴格只回傳 JSON 陣列格式（不要有 markdown 
+```json 標記或多餘文字），每個元素必須包含：
     - "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一
-    - "類型": 只能是 "上課", "兼職", "作業" 其中之一（打工/班表請歸類為 "兼職"，報告/考試準備歸類為 "作業"，其餘課程為 "上課"）
+    - "類型": 只能是 "上課", "兼職", "作業" 其中之一
     - "名稱": 簡短行程名稱（字串）
     - "開始": 24小時制 HH:MM（例如 "08:20"）
     - "結束": 24小時制 HH:MM（例如 "12:10"）
@@ -63,14 +64,50 @@ def parse_schedule_image(img: Image.Image, api_key: str):
         config=types.GenerateContentConfig(temperature=0.1)
     )
     raw = response.text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
+    if raw.startswith("
+```"):
+        raw = raw.split("
+```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    return json.loads(raw.strip())
+
+def parse_roster_image(img: Image.Image, api_key: str, target_name: str, rules_text: str):
+    """模式 2：讀取多人代號式班表，依據姓名與代碼規則轉成每週排班"""
+    client = genai.Client(api_key=api_key)
+    prompt = f"""
+    這是一張多人代號式排班表。請幫我找到姓名欄位為「{target_name}」的那一橫排。
+    班別代碼對照規則如下：
+    {rules_text}
+
+    請對照上方表頭的「星期」（一、二、三、四、五、六、日），讀取「{target_name}」在各個星期對應的班別代碼，並轉換成時間。
+    重要規定：
+    1. 若該格代碼為休假（如：休、例、特、國、空值或規則中標示休假者），請直接跳過不要輸出。
+    2. 若同一星期出現多次（例如跨兩週），請只取最前面一週（或主要出現的排班），避免重複塞滿同一天。
+    3. 若格子上有直接標示時間（例如 0930-17 或 15-19），請優先使用格子上的時間。
+    4. 請嚴格只回傳 JSON 陣列格式（不要有 markdown 
+```json 標記或多餘文字），每個元素必須包含：
+       - "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一
+       - "類型": 固定為 "兼職"
+       - "名稱": 格式為 "班別代碼(姓名)" 或 "兼職班別代碼"（例如 "A2班"）
+       - "開始": 24小時制 HH:MM（例如 "09:30"）
+       - "結束": 24小時制 HH:MM（例如 "18:00"）
+    """
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=[img, prompt],
+        config=types.GenerateContentConfig(temperature=0.1)
+    )
+    raw = response.text.strip()
+    if raw.startswith("
+```"):
+        raw = raw.split("
+```")[1]
         if raw.startswith("json"):
             raw = raw[4:]
     return json.loads(raw.strip())
 
 def has_real_overlap(matches):
-    """檢查同一格內的多個行程是否真的有時間重疊（而非只是前後接續）"""
     for i in range(len(matches)):
         for j in range(i + 1, len(matches)):
             s1, e1 = matches[i][2], matches[i][3]
@@ -124,7 +161,6 @@ def build_timetable_html(df, start_hour=8, end_hour=23):
                 items_html = "<br>".join([f"[{t}] {n} ({st_t}–{ed_t})" for t, n, _, _, st_t, ed_t in matches])
                 html += f"<td style='background-color:#FADBD8; border: 2px solid #E74C3C; color:#922B21;'><b>衝突</b><br>{items_html}</td>"
             else:
-                # 同一小時內前後接續，沒有真正重疊 → 分塊顯示，不標紅框
                 blocks = ""
                 for t, name, _, _, st_t, ed_t in matches:
                     bg = color_map.get(t, "#EAEDED")
@@ -154,10 +190,31 @@ st.title("早八救星：血條告急警報器")
 st.caption("大專生課業、兼職與精力動態平衡決策助手｜團隊：早八不睡覺")
 
 with st.sidebar:
-    st.header("1. 上傳行事曆圖片自動辨識")
+    st.header("1. 上傳圖片自動辨識")
     api_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
     if not api_key:
         api_key = st.text_input("輸入 Gemini API Key", type="password", help="於 Google AI Studio 免費申請")
+
+    img_mode = st.radio(
+        "選擇圖片類型",
+        ["一般課表 / 行事曆（含時間）", "代號式班表（依姓名與規則）"]
+    )
+
+    if img_mode == "代號式班表（依姓名與規則）":
+        target_name = st.text_input("輸入你在班表上的姓名", value="郭子柔")
+        default_rules = (
+            "A: 08:00-16:30\n"
+            "A2: 09:30-18:00\n"
+            "A6: 09:00-17:30\n"
+            "A7: 10:00-18:30\n"
+            "B: 13:30-22:00\n"
+            "C: 14:00-22:30\n"
+            "G: 18:00-22:00\n"
+            "M2: 12:00-20:30\n"
+            "休/例/特/國0: 休假（跳過）"
+        )
+        rules_text = st.text_area("輸入班別代碼規則（可自行修改）", value=default_rules, height=180)
+
     uploaded_img = st.file_uploader("上傳課表 / 班表截圖", type=["png", "jpg", "jpeg"])
 
     if uploaded_img:
@@ -166,10 +223,16 @@ with st.sidebar:
         if st.button("AI 辨識並匯入星期表", type="primary", use_container_width=True):
             if not api_key:
                 st.error("請先填入 Gemini API Key！")
+            elif img_mode == "代號式班表（依姓名與規則）" and not target_name.strip():
+                st.error("請先輸入你在班表上的姓名！")
             else:
-                with st.spinner("Gemini 正在讀取圖片中的課表與班表..."):
+                with st.spinner("Gemini 正在讀取圖片並轉換時間..."):
                     try:
-                        parsed = parse_schedule_image(img, api_key)
+                        if img_mode == "代號式班表（依姓名與規則）":
+                            parsed = parse_roster_image(img, api_key, target_name.strip(), rules_text)
+                        else:
+                            parsed = parse_schedule_image(img, api_key)
+
                         valid_items = []
                         for item in parsed:
                             if all(k in item for k in ("星期", "類型", "名稱", "開始", "結束")):
@@ -180,7 +243,7 @@ with st.sidebar:
                             st.success(f"成功辨識並匯入 {len(valid_items)} 筆行程！")
                             st.rerun()
                         else:
-                            st.warning("沒有辨識到符合格式的行程，請換一張較清晰的截圖試試。")
+                            st.warning("沒有辨識到符合格式的行程，請確認姓名與圖片是否清晰。")
                     except Exception as e:
                         st.error(f"辨識失敗：{e}")
 
@@ -226,7 +289,7 @@ df = pd.DataFrame(st.session_state.schedule)
 tab0, tab1, tab2, tab3 = st.tabs(["每週課表 / 班表", "精力血條與衝突預警", "自動排休息時間", "管理我的行程"])
 
 if df.empty:
-    st.info("目前行程表是空的，請從左側上傳行事曆圖片或使用選單新增！")
+    st.info("目前行程表是空的，請從左側上傳圖片或使用選單新增！")
 else:
     present_days = [d for d in days_order if d in df["星期"].unique()]
     day_scores = {}

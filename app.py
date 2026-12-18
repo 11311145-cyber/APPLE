@@ -1,6 +1,10 @@
+import json
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
+from PIL import Image
+from google import genai
+from google.genai import types
 from validate import span, overlap_minutes
 
 st.set_page_config(page_title="早八救星：血條告急警報器", layout="wide")
@@ -41,46 +45,61 @@ def find_rest_slots(day_events, start_hour=8, end_hour=23, buf=30, min_rest=60):
         rests.append((cur, end_hour * 60, end_hour * 60 - cur))
     return rests
 
+def parse_schedule_image(img: Image.Image, api_key: str):
+    """使用 Gemini 視覺辨識讀取行事曆/課表/班表圖片，回傳結構化 JSON 陣列"""
+    client = genai.Client(api_key=api_key)
+    prompt = """
+    請讀取這張行事曆、課表或班表圖片中的所有行程。
+    請嚴格只回傳 JSON 陣列格式（不要有 markdown ```json 標記或多餘文字），每個元素必須包含：
+    - "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一
+    - "類型": 只能是 "上課", "兼職", "作業" 其中之一（打工/班表請歸類為 "兼職"，報告/考試準備歸類為 "作業"，其餘課程為 "上課"）
+    - "名稱": 簡短行程名稱（字串）
+    - "開始": 24小時制 HH:MM（例如 "08:00"）
+    - "結束": 24小時制 HH:MM（例如 "12:00"）
+    """
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[img, prompt],
+        config=types.GenerateContentConfig(temperature=0.1)
+    )
+    raw = response.text.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    return json.loads(raw.strip())
+
 def build_timetable_html(df, start_hour=8, end_hour=23):
     days = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
-    color_map = {
-        "上課": "#D6EAF8",
-        "兼職": "#FDEBD0",
-        "作業": "#E8DAEF",
-    }
-    border_map = {
-        "上課": "#2E86C1",
-        "兼職": "#CA6F1E",
-        "作業": "#8E44AD",
-    }
+    color_map = {"上課": "#D6EAF8", "兼職": "#FDEBD0", "作業": "#E8DAEF"}
+    border_map = {"上課": "#2E86C1", "兼職": "#CA6F1E", "作業": "#8E44AD"}
 
-    # 建立每小時一格的表格
     html = """
     <style>
         .timetable { width: 100%; border-collapse: collapse; font-size: 13px; text-align: center; }
         .timetable th { background-color: #1B2631; color: white; padding: 8px; border: 1px solid #BDC3C7; }
         .timetable td { border: 1px solid #D5D8DC; padding: 6px 4px; vertical-align: middle; min-width: 90px; height: 42px; }
         .time-col { background-color: #F4F6F7; font-weight: bold; width: 70px; }
-        .cell-box { border-radius: 4px; padding: 2px 4px; margin: 2px 0; font-size: 12px; font-weight: 500; }
     </style>
-    <table class="timetable">
-        <tr><th>時間</th>
+    <table class="timetable"><tr><th>時間</th>
     """
     for d in days:
         html += f"<th>{d}</th>"
     html += "</tr>"
 
     for h in range(start_hour, end_hour):
-        slot_s = h * 60
-        slot_e = (h + 1) * 60
+        slot_s, slot_e = h * 60, (h + 1) * 60
         html += f"<tr><td class='time-col'>{h:02d}:00</td>"
         for d in days:
             matches = []
             sub = df[df["星期"] == d]
             for _, r in sub.iterrows():
-                s, e = span(r["開始"], r["結束"])
-                if s < slot_e and e > slot_s:
-                    matches.append((r["類型"], r["名稱"]))
+                try:
+                    s, e = span(r["開始"], r["結束"])
+                    if s < slot_e and e > slot_s:
+                        matches.append((r["類型"], r["名稱"]))
+                except Exception:
+                    continue
             if not matches:
                 html += "<td></td>"
             elif len(matches) == 1:
@@ -89,7 +108,6 @@ def build_timetable_html(df, start_hour=8, end_hour=23):
                 bd = border_map.get(t, "#7F8C8D")
                 html += f"<td style='background-color:{bg}; border-left: 4px solid {bd};'><b>[{t}]</b><br>{name}</td>"
             else:
-                # 時段重疊顯示紅色警告
                 items_html = "<br>".join([f"[{t}] {n}" for t, n in matches])
                 html += f"<td style='background-color:#FADBD8; border: 2px solid #E74C3C; color:#922B21;'><b>衝突</b><br>{items_html}</td>"
         html += "</tr>"
@@ -115,7 +133,38 @@ st.title("早八救星：血條告急警報器")
 st.caption("大專生課業、兼職與精力動態平衡決策助手｜團隊：早八不睡覺")
 
 with st.sidebar:
-    st.header("1. 新增上課 / 班表")
+    st.header("1. 上傳行事曆圖片自動辨識")
+    api_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
+    if not api_key:
+        api_key = st.text_input("輸入 Gemini API Key", type="password", help="於 Google AI Studio 免費申請")
+    uploaded_img = st.file_uploader("上傳課表 / 班表截圖", type=["png", "jpg", "jpeg"])
+
+    if uploaded_img:
+        img = Image.open(uploaded_img)
+        st.image(img, caption="已上傳預覽", use_container_width=True)
+        if st.button("AI 辨識並匯入星期表", type="primary", use_container_width=True):
+            if not api_key:
+                st.error("請先填入 Gemini API Key！")
+            else:
+                with st.spinner("Gemini 正在讀取圖片中的課表與班表..."):
+                    try:
+                        parsed = parse_schedule_image(img, api_key)
+                        valid_items = []
+                        for item in parsed:
+                            if all(k in item for k in ("星期", "類型", "名稱", "開始", "結束")):
+                                if item["星期"] in days_order:
+                                    valid_items.append(item)
+                        if valid_items:
+                            st.session_state.schedule.extend(valid_items)
+                            st.success(f"成功辨識並匯入 {len(valid_items)} 筆行程！")
+                            st.rerun()
+                        else:
+                            st.warning("沒有辨識到符合格式的行程，請換一張較清晰的截圖試試。")
+                    except Exception as e:
+                        st.error(f"辨識失敗：{e}")
+
+    st.divider()
+    st.header("2. 手動新增上課 / 班表")
     with st.form("add_event_form", clear_on_submit=False):
         sel_day = st.selectbox("星期幾", days_order, index=3)
         sel_type = st.selectbox("類型", ["上課", "兼職", "作業"])
@@ -126,17 +175,14 @@ with st.sidebar:
         with c2:
             sel_end = st.selectbox("結束時間", time_options, index=time_options.index("22:00"))
         submitted = st.form_submit_button("＋ 新增到行程表", use_container_width=True)
-
         if submitted:
             if time_options.index(sel_end) <= time_options.index(sel_start):
                 st.error("結束時間必須晚於開始時間！")
             else:
                 st.session_state.schedule.append({
-                    "星期": sel_day,
-                    "類型": sel_type,
+                    "星期": sel_day, "類型": sel_type,
                     "名稱": sel_name.strip() or sel_type,
-                    "開始": sel_start,
-                    "結束": sel_end,
+                    "開始": sel_start, "結束": sel_end,
                 })
                 st.success(f"已新增：{sel_day} {sel_start}–{sel_end} {sel_name}")
 
@@ -149,18 +195,17 @@ with st.sidebar:
         st.rerun()
 
     st.divider()
-    st.header("2. 緩衝與精力設定")
+    st.header("3. 緩衝與精力設定")
     buf_min = st.number_input("通勤緩衝時間 (分鐘)", 0, 60, 30, 5)
     sleep = st.number_input("前晚睡眠時數 (小時)", 0.0, 12.0, 5.5, 0.5)
     energy = st.slider("自評精力 (1=極累, 5=滿血)", 1, 5, 2)
     carry = 0.15 if st.checkbox("觸發跨日疲勞加成 (+15%)", value=True) else 0.0
 
 df = pd.DataFrame(st.session_state.schedule)
-
 tab0, tab1, tab2, tab3 = st.tabs(["每週課表 / 班表", "精力血條與衝突預警", "自動排休息時間", "管理我的行程"])
 
 if df.empty:
-    st.info("目前行程表是空的，請從左側選單新增你的上課或兼職時間！")
+    st.info("目前行程表是空的，請從左側上傳行事曆圖片或使用選單新增！")
 else:
     present_days = [d for d in days_order if d in df["星期"].unique()]
     day_scores = {}
@@ -168,15 +213,16 @@ else:
 
     for d in present_days:
         sub = df[df["星期"] == d].reset_index(drop=True)
-        total_min = 0
-        max_run = 0
-        spans = []
+        total_min, max_run, spans = 0, 0, []
         for _, r in sub.iterrows():
-            s, e = span(r["開始"], r["結束"])
-            dur = e - s
-            total_min += dur
-            max_run = max(max_run, dur)
-            spans.append((s, e, r["名稱"]))
+            try:
+                s, e = span(r["開始"], r["結束"])
+                dur = e - s
+                total_min += dur
+                max_run = max(max_run, dur)
+                spans.append((s, e, r["名稱"]))
+            except Exception:
+                continue
 
         for i in range(len(spans)):
             for j in range(i + 1, len(spans)):
@@ -200,7 +246,6 @@ else:
                     st.error(c)
             else:
                 st.success("恭喜！所有課表與班表皆無時間重疊衝突。")
-
             high_days = [d for d, sc in day_scores.items() if sc >= 75]
             if high_days:
                 st.warning(f"高負荷紅燈警戒日：{', '.join(high_days)}（建議優先安排休息或拆分任務）")
@@ -210,21 +255,15 @@ else:
             x_days = list(day_scores.keys())
             y_scores = list(day_scores.values())
             colors = ["#E74C3C" if s >= 75 else "#00B87C" for s in y_scores]
-
             fig = go.Figure(go.Bar(
-                x=y_scores,
-                y=x_days,
-                orientation="h",
-                marker_color=colors,
-                text=[f"{s} 分" for s in y_scores],
-                textposition="outside"
+                x=y_scores, y=x_days, orientation="h",
+                marker_color=colors, text=[f"{s} 分" for s in y_scores], textposition="outside"
             ))
             fig.add_vline(x=75, line_dash="dash", line_color="red", annotation_text="75 分紅燈警戒線")
             fig.update_layout(
                 xaxis=dict(range=[0, 105], title="四維負荷分數"),
                 yaxis=dict(autorange="reversed"),
-                height=360,
-                margin=dict(l=20, r=40, t=30, b=30)
+                height=360, margin=dict(l=20, r=40, t=30, b=30)
             )
             st.plotly_chart(fig, use_container_width=True)
 

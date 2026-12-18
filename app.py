@@ -45,67 +45,58 @@ def find_rest_slots(day_events, start_hour=8, end_hour=23, buf=30, min_rest=60):
         rests.append((cur, end_hour * 60, end_hour * 60 - cur))
     return rests
 
+def clean_json_text(text: str):
+    raw = text.strip()
+    fence = chr(96) * 3
+    if raw.startswith(fence):
+        parts = raw.split(fence)
+        if len(parts) >= 2:
+            raw = parts[1].strip()
+            if raw.lower().startswith("json"):
+                raw = raw[4:].strip()
+    return json.loads(raw)
+
 def parse_schedule_image(img: Image.Image, api_key: str):
-    """模式 1：讀取直接標示時間的課表/行事曆圖片"""
     client = genai.Client(api_key=api_key)
-    prompt = """
-    請讀取這張行事曆、課表或班表圖片中的所有行程。
-    請嚴格只回傳 JSON 陣列格式（不要有 markdown 
-```json 標記或多餘文字），每個元素必須包含：
-    - "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一
-    - "類型": 只能是 "上課", "兼職", "作業" 其中之一
-    - "名稱": 簡短行程名稱（字串）
-    - "開始": 24小時制 HH:MM（例如 "08:20"）
-    - "結束": 24小時制 HH:MM（例如 "12:10"）
-    """
+    prompt = (
+        "請讀取這張行事曆、課表或班表圖片中的所有行程。\n"
+        "請嚴格只回傳 JSON 陣列格式（不要有 markdown 標記或多餘文字），每個元素必須包含：\n"
+        '- "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一\n'
+        '- "類型": 只能是 "上課", "兼職", "作業" 其中之一\n'
+        '- "名稱": 簡短行程名稱（字串）\n'
+        '- "開始": 24小時制 HH:MM（例如 "08:20"）\n'
+        '- "結束": 24小時制 HH:MM（例如 "12:10"）\n'
+    )
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=[img, prompt],
         config=types.GenerateContentConfig(temperature=0.1)
     )
-    raw = response.text.strip()
-    if raw.startswith("
-```"):
-        raw = raw.split("
-```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    return json.loads(raw.strip())
+    return clean_json_text(response.text)
 
 def parse_roster_image(img: Image.Image, api_key: str, target_name: str, rules_text: str):
-    """模式 2：讀取多人代號式班表，依據姓名與代碼規則轉成每週排班"""
     client = genai.Client(api_key=api_key)
-    prompt = f"""
-    這是一張多人代號式排班表。請幫我找到姓名欄位為「{target_name}」的那一橫排。
-    班別代碼對照規則如下：
-    {rules_text}
-
-    請對照上方表頭的「星期」（一、二、三、四、五、六、日），讀取「{target_name}」在各個星期對應的班別代碼，並轉換成時間。
-    重要規定：
-    1. 若該格代碼為休假（如：休、例、特、國、空值或規則中標示休假者），請直接跳過不要輸出。
-    2. 若同一星期出現多次（例如跨兩週），請只取最前面一週（或主要出現的排班），避免重複塞滿同一天。
-    3. 若格子上有直接標示時間（例如 0930-17 或 15-19），請優先使用格子上的時間。
-    4. 請嚴格只回傳 JSON 陣列格式（不要有 markdown 
-```json 標記或多餘文字），每個元素必須包含：
-       - "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一
-       - "類型": 固定為 "兼職"
-       - "名稱": 格式為 "班別代碼(姓名)" 或 "兼職班別代碼"（例如 "A2班"）
-       - "開始": 24小時制 HH:MM（例如 "09:30"）
-       - "結束": 24小時制 HH:MM（例如 "18:00"）
-    """
+    prompt = (
+        f"這是一張多人代號式排班表。請幫我找到姓名欄位為「{target_name}」的那一橫排。\n"
+        f"班別代碼對照規則如下：\n{rules_text}\n\n"
+        f"請對照上方表頭的「星期」（一、二、三、四、五、六、日），讀取「{target_name}」在各個星期對應的班別代碼，並轉換成時間。\n"
+        "重要規定：\n"
+        "1. 若該格代碼為休假（如：休、例、特、國、空值或規則中標示休假者），請直接跳過不要輸出。\n"
+        "2. 若同一星期出現多次（例如跨兩週），請只取最前面一週，避免重複塞滿同一天。\n"
+        "3. 若格子上有直接標示時間（例如 0930-17 或 15-19），請優先使用格子上的時間。\n"
+        "4. 請嚴格只回傳 JSON 陣列格式（不要有 markdown 標記或多餘文字），每個元素必須包含：\n"
+        '   - "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一\n'
+        '   - "類型": 固定為 "兼職"\n'
+        '   - "名稱": 格式為 "班別代碼(姓名)" 或 "兼職班別代碼"（例如 "A2班"）\n'
+        '   - "開始": 24小時制 HH:MM（例如 "09:30"）\n'
+        '   - "結束": 24小時制 HH:MM（例如 "18:00"）\n'
+    )
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=[img, prompt],
         config=types.GenerateContentConfig(temperature=0.1)
     )
-    raw = response.text.strip()
-    if raw.startswith("
-```"):
-        raw = raw.split("
-```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    return json.loads(raw.strip())
+    return clean_json_text(response.text)
 
 def has_real_overlap(matches):
     for i in range(len(matches)):

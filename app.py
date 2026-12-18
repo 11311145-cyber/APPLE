@@ -54,8 +54,8 @@ def parse_schedule_image(img: Image.Image, api_key: str):
     - "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一
     - "類型": 只能是 "上課", "兼職", "作業" 其中之一（打工/班表請歸類為 "兼職"，報告/考試準備歸類為 "作業"，其餘課程為 "上課"）
     - "名稱": 簡短行程名稱（字串）
-    - "開始": 24小時制 HH:MM（例如 "08:00"）
-    - "結束": 24小時制 HH:MM（例如 "12:00"）
+    - "開始": 24小時制 HH:MM（例如 "08:20"）
+    - "結束": 24小時制 HH:MM（例如 "12:10"）
     """
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
@@ -69,6 +69,16 @@ def parse_schedule_image(img: Image.Image, api_key: str):
             raw = raw[4:]
     return json.loads(raw.strip())
 
+def has_real_overlap(matches):
+    """檢查同一格內的多個行程是否真的有時間重疊（而非只是前後接續）"""
+    for i in range(len(matches)):
+        for j in range(i + 1, len(matches)):
+            s1, e1 = matches[i][2], matches[i][3]
+            s2, e2 = matches[j][2], matches[j][3]
+            if max(s1, s2) < min(e1, e2):
+                return True
+    return False
+
 def build_timetable_html(df, start_hour=8, end_hour=23):
     days = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
     color_map = {"上課": "#D6EAF8", "兼職": "#FDEBD0", "作業": "#E8DAEF"}
@@ -78,8 +88,9 @@ def build_timetable_html(df, start_hour=8, end_hour=23):
     <style>
         .timetable { width: 100%; border-collapse: collapse; font-size: 13px; text-align: center; }
         .timetable th { background-color: #1B2631; color: white; padding: 8px; border: 1px solid #BDC3C7; }
-        .timetable td { border: 1px solid #D5D8DC; padding: 6px 4px; vertical-align: middle; min-width: 90px; height: 42px; }
-        .time-col { background-color: #F4F6F7; font-weight: bold; width: 70px; }
+        .timetable td { border: 1px solid #D5D8DC; padding: 4px; vertical-align: middle; min-width: 95px; height: 46px; }
+        .time-col { background-color: #F4F6F7; font-weight: bold; width: 65px; }
+        .sub-item { padding: 3px 4px; margin: 2px 0; border-radius: 4px; font-size: 12px; }
     </style>
     <table class="timetable"><tr><th>時間</th>
     """
@@ -97,31 +108,41 @@ def build_timetable_html(df, start_hour=8, end_hour=23):
                 try:
                     s, e = span(r["開始"], r["結束"])
                     if s < slot_e and e > slot_s:
-                        matches.append((r["類型"], r["名稱"]))
+                        matches.append((r["類型"], r["名稱"], s, e, r["開始"], r["結束"]))
                 except Exception:
                     continue
+            matches.sort(key=lambda x: x[2])
+
             if not matches:
                 html += "<td></td>"
             elif len(matches) == 1:
-                t, name = matches[0]
+                t, name, _, _, st_t, ed_t = matches[0]
                 bg = color_map.get(t, "#EAEDED")
                 bd = border_map.get(t, "#7F8C8D")
-                html += f"<td style='background-color:{bg}; border-left: 4px solid {bd};'><b>[{t}]</b><br>{name}</td>"
-            else:
-                items_html = "<br>".join([f"[{t}] {n}" for t, n in matches])
+                html += f"<td style='background-color:{bg}; border-left: 4px solid {bd};'><b>[{t}]</b><br>{name}<br><span style='font-size:10px;color:#555;'>{st_t}–{ed_t}</span></td>"
+            elif has_real_overlap(matches):
+                items_html = "<br>".join([f"[{t}] {n} ({st_t}–{ed_t})" for t, n, _, _, st_t, ed_t in matches])
                 html += f"<td style='background-color:#FADBD8; border: 2px solid #E74C3C; color:#922B21;'><b>衝突</b><br>{items_html}</td>"
+            else:
+                # 同一小時內前後接續，沒有真正重疊 → 分塊顯示，不標紅框
+                blocks = ""
+                for t, name, _, _, st_t, ed_t in matches:
+                    bg = color_map.get(t, "#EAEDED")
+                    bd = border_map.get(t, "#7F8C8D")
+                    blocks += f"<div class='sub-item' style='background-color:{bg}; border-left: 3px solid {bd};'><b>[{t}]</b> {name} <span style='font-size:10px;color:#555;'>({st_t}–{ed_t})</span></div>"
+                html += f"<td>{blocks}</td>"
         html += "</tr>"
     html += "</table>"
     return html
 
-time_options = [f"{h:02d}:{m:02d}" for h in range(6, 24) for m in (0, 30)]
+time_options = [f"{h:02d}:{m:02d}" for h in range(6, 24) for m in (0, 10, 20, 30, 40, 50)]
 days_order = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
 
 default_rows = [
-    {"星期": "週一", "類型": "上課", "名稱": "會計學", "開始": "08:00", "結束": "11:00"},
+    {"星期": "週一", "類型": "上課", "名稱": "會計學", "開始": "08:20", "結束": "11:10"},
     {"星期": "週一", "類型": "兼職", "名稱": "門市晚班", "開始": "17:00", "結束": "21:00"},
-    {"星期": "週三", "類型": "上課", "名稱": "統計學", "開始": "09:00", "結束": "12:00"},
-    {"星期": "週四", "類型": "上課", "名稱": "早八程式設計", "開始": "08:00", "結束": "12:00"},
+    {"星期": "週三", "類型": "上課", "名稱": "統計學", "開始": "09:20", "結束": "12:10"},
+    {"星期": "週四", "類型": "上課", "名稱": "早八程式設計", "開始": "08:20", "結束": "12:10"},
     {"星期": "週四", "類型": "兼職", "名稱": "早午班", "開始": "11:00", "結束": "15:00"},
     {"星期": "週四", "類型": "作業", "名稱": "大型報告初稿", "開始": "19:00", "結束": "21:00"},
 ]

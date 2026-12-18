@@ -41,7 +41,6 @@ def find_rest_slots(day_events, start_hour=8, end_hour=23, buf=30, min_rest=60):
         rests.append((cur, end_hour * 60, end_hour * 60 - cur))
     return rests
 
-# 產生每 30 分鐘一個選項的時間選單 (06:00 ~ 23:30)
 time_options = [f"{h:02d}:{m:02d}" for h in range(6, 24) for m in (0, 30)]
 days_order = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
 
@@ -60,7 +59,6 @@ if "schedule" not in st.session_state:
 st.title("早八救星：血條告急警報器")
 st.caption("大專生課業、兼職與精力動態平衡決策助手｜團隊：早八不睡覺")
 
-# 左側邊欄：用選單新增行程
 with st.sidebar:
     st.header("1. 新增上課 / 班表")
     with st.form("add_event_form", clear_on_submit=False):
@@ -148,4 +146,47 @@ else:
                 st.warning(f"高負荷紅燈警戒日：{', '.join(high_days)}（建議優先安排休息或拆分任務）")
 
         with col2:
-            st.subheader("每日
+            st.subheader("每日負荷分數對比（≥ 75 分紅燈）")
+            x_days = list(day_scores.keys())
+            y_scores = list(day_scores.values())
+            colors = ["#E74C3C" if s >= 75 else "#00B87C" for s in y_scores]
+
+            fig = go.Figure(go.Bar(
+                x=y_scores,
+                y=x_days,
+                orientation="h",
+                marker_color=colors,
+                text=[f"{s} 分" for s in y_scores],
+                textposition="outside"
+            ))
+            fig.add_vline(x=75, line_dash="dash", line_color="red", annotation_text="75 分紅燈警戒線")
+            fig.update_layout(
+                xaxis=dict(range=[0, 105], title="四維負荷分數"),
+                yaxis=dict(autorange="reversed"),
+                height=360,
+                margin=dict(l=20, r=40, t=30, b=30)
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+    with tab2:
+        st.subheader(f"系統自動建議之休息空檔（已保留前後 {buf_min} 分鐘通勤緩衝）")
+        min_rest = st.slider("最短可安排休息時間 (分鐘)", 30, 180, 60, 15)
+        for d in present_days:
+            sub = df[df["星期"] == d]
+            rests = find_rest_slots(sub, start_hour=8, end_hour=23, buf=buf_min, min_rest=min_rest)
+            with st.expander(f"{d}（負荷 {day_scores[d]} 分｜找到 {len(rests)} 個建議休息時段）", expanded=True):
+                if rests:
+                    for rs, re, dur in rests:
+                        label = "建議午休 / 補眠" if dur >= 120 else "建議短暫休息 / 放空"
+                        st.write(f"- **{fmt_min(rs)} – {fmt_min(re)}**（共 **{dur} 分鐘**）→ {label}")
+                else:
+                    st.write("這天行程排太滿，找不到足夠的連續休息空檔！")
+
+    with tab3:
+        st.subheader("目前已加入的行程")
+        for idx, row in df.iterrows():
+            c_info, c_del = st.columns([5, 1])
+            c_info.write(f"**{row['星期']}** ｜ `{row['類型']}` {row['名稱']}（{row['開始']}–{row['結束']}）")
+            if c_del.button("刪除", key=f"del_{idx}"):
+                st.session_state.schedule.pop(idx)
+                st.rerun()

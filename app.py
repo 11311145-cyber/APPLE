@@ -58,7 +58,7 @@ def parse_schedule_image(img: Image.Image, api_key: str):
     - "結束": 24小時制 HH:MM（例如 "12:00"）
     """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[img, prompt],
         config=types.GenerateContentConfig(temperature=0.1)
     )

@@ -192,7 +192,7 @@ with st.sidebar:
     )
 
     if img_mode == "代號式班表（依姓名與規則）":
-        target_name = st.text_input("輸入你在班表上的姓名", value="郭子柔")
+        target_name = st.text_input("輸入你在班表上的姓名", value="王小明")
         default_rules = (
             "A: 08:00-16:30\n"
             "A2: 09:30-18:00\n"

@@ -74,15 +74,15 @@ def parse_schedule_image(img: Image.Image, api_key: str):
     )
     return clean_json_text(response.text)
 
-def parse_roster_image(img: Image.Image, api_key: str, target_name: str, rules_text: str):
+def parse_roster_image(img: Image.Image, api_key: str, target_name: str, rules_text: str, week_hint: str):
     client = genai.Client(api_key=api_key)
     prompt = (
-        f"這是一張多人代號式排班表。請幫我找到姓名欄位為「{target_name}」的那一橫排。\n"
+        f"這是一張多人代號式排班表。請找到姓名欄位為「{target_name}」的那一橫排。\n"
         f"班別代碼對照規則如下：\n{rules_text}\n\n"
-        f"請對照上方表頭的「星期」（一、二、三、四、五、六、日），讀取「{target_name}」在各個星期對應的班別代碼，並轉換成時間。\n"
+        f"本次只需要讀取這個區間的班表：【{week_hint}】\n"
         "重要規定：\n"
-        "1. 若該格代碼為休假（如：休、例、特、國、空值或規則中標示休假者），請直接跳過不要輸出。\n"
-        "2. 若同一星期出現多次（例如跨兩週），請只取最前面一週，避免重複塞滿同一天。\n"
+        "1. 請嚴格只讀取上述指定區間（日期或週次）的欄位，其他週次的班不要輸出。\n"
+        "2. 若該格代碼為休假（如：休、例、特、國0、空值或規則中標示休假者），請直接跳過不要輸出。\n"
         "3. 若格子上有直接標示時間（例如 0930-17 或 15-19），請優先使用格子上的時間。\n"
         "4. 請嚴格只回傳 JSON 陣列格式（不要有 markdown 標記或多餘文字），每個元素必須包含：\n"
         '   - "星期": 只能是 "週一", "週二", "週三", "週四", "週五", "週六", "週日" 其中之一\n'
@@ -192,7 +192,8 @@ with st.sidebar:
     )
 
     if img_mode == "代號式班表（依姓名與規則）":
-        target_name = st.text_input("輸入你在班表上的姓名", value="王小明")
+        target_name = st.text_input("輸入你在班表上的姓名", value="小明")
+        week_hint = st.text_input("要匯入哪一週 / 日期區間", value="第 1 週（或例如 12/14-12/20）")
         default_rules = (
             "A: 08:00-16:30\n"
             "A2: 09:30-18:00\n"
@@ -220,7 +221,7 @@ with st.sidebar:
                 with st.spinner("Gemini 正在讀取圖片並轉換時間..."):
                     try:
                         if img_mode == "代號式班表（依姓名與規則）":
-                            parsed = parse_roster_image(img, api_key, target_name.strip(), rules_text)
+                            parsed = parse_roster_image(img, api_key, target_name.strip(), rules_text, week_hint.strip())
                         else:
                             parsed = parse_schedule_image(img, api_key)
 
@@ -234,7 +235,7 @@ with st.sidebar:
                             st.success(f"成功辨識並匯入 {len(valid_items)} 筆行程！")
                             st.rerun()
                         else:
-                            st.warning("沒有辨識到符合格式的行程，請確認姓名與圖片是否清晰。")
+                            st.warning("沒有辨識到符合格式的行程，請確認姓名、週次與圖片是否清晰。")
                     except Exception as e:
                         st.error(f"辨識失敗：{e}")
 
@@ -267,6 +268,9 @@ with st.sidebar:
         st.rerun()
     if col_clear.button("全部清空", use_container_width=True):
         st.session_state.schedule = []
+        st.rerun()
+    if st.button("僅清除兼職（保留課表）", use_container_width=True):
+        st.session_state.schedule = [r for r in st.session_state.schedule if r["類型"] != "兼職"]
         st.rerun()
 
     st.divider()

@@ -339,7 +339,7 @@ tab0, tab1, tab2, tab3, tab4 = st.tabs([
     "AI 推薦可排班日與身體負荷表",
     "精力血條與衝突預警",
     "自動排休息時間",
-    "管理我的行程"
+    "管理我的行程（可直接編輯）"
 ])
 
 if df.empty:
@@ -354,7 +354,6 @@ else:
         sub = df[df["星期"] == d].reset_index(drop=True)
         total_min, max_run, spans = 0, 0, []
         class_h, work_h, hw_h = 0.0, 0.0, 0.0
-        has_morning_8 = False
 
         for _, r in sub.iterrows():
             try:
@@ -365,8 +364,6 @@ else:
                 spans.append((s, e, r["名稱"]))
                 if r["類型"] == "上課":
                     class_h += dur / 60
-                    if s <= 9 * 60:
-                        has_morning_8 = True
                 elif r["類型"] == "兼職":
                     work_h += dur / 60
                 else:
@@ -510,10 +507,23 @@ else:
                     st.write("這天行程排太滿，找不到足夠的連續休息空檔！")
 
     with tab4:
-        st.subheader("目前已加入的行程")
-        for idx, row in df.iterrows():
-            c_info, c_del = st.columns([5, 1])
-            c_info.write(f"**{row['星期']}** ｜ `{row['類型']}` {row['名稱']}（{row['開始']}–{row['結束']}）")
-            if c_del.button("刪除", key=f"del_{idx}"):
-                st.session_state.schedule.pop(idx)
-                st.rerun()
+        st.subheader("直接編輯或刪除行程（像 Excel 一樣點兩下修改）")
+        edited_df = st.data_editor(
+            df,
+            num_rows="dynamic",
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "星期": st.column_config.SelectboxColumn("星期", options=days_order, required=True),
+                "類型": st.column_config.SelectboxColumn("類型", options=["上課", "兼職", "作業"], required=True),
+                "名稱": st.column_config.TextColumn("名稱", required=True),
+                "開始": st.column_config.SelectboxColumn("開始", options=time_options, required=True),
+                "結束": st.column_config.SelectboxColumn("結束", options=time_options, required=True),
+            },
+            key="schedule_editor"
+        )
+        if st.button("💾 儲存修改並更新課表", type="primary"):
+            cleaned = edited_df.dropna(subset=["星期", "類型", "名稱", "開始", "結束"])
+            st.session_state.schedule = cleaned.to_dict("records")
+            st.success("已更新！所有課表、衝突警報與負荷分數皆已重新計算。")
+            st.rerun()

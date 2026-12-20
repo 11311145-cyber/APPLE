@@ -1,3 +1,4 @@
+import os
 import json
 import streamlit as st
 import pandas as pd
@@ -8,6 +9,39 @@ from google.genai import types
 from validate import span, overlap_minutes
 
 st.set_page_config(page_title="早八救星：血條告急警報器", layout="wide")
+
+SETTINGS_FILE = "user_settings.json"
+
+def load_settings():
+    default = {
+        "target_name": "小明",
+        "rules_text": (
+            "A: 08:00-16:30\n"
+            "A2: 09:30-18:00\n"
+            "A6: 09:00-17:30\n"
+            "A7: 10:00-18:30\n"
+            "B: 13:30-22:00\n"
+            "C: 14:00-22:30\n"
+            "G: 18:00-22:00\n"
+            "M2: 12:00-20:30\n"
+            "休/例/特/國0: 休假（跳過）"
+        )
+    }
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                default.update(data)
+        except Exception:
+            pass
+    return default
+
+def save_settings(name, rules):
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"target_name": name, "rules_text": rules}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 def load_score(h, run, sleep, energy, carry):
     a = min(h / 12, 1) * 100
@@ -102,7 +136,6 @@ def parse_roster_image(img: Image.Image, api_key: str, target_name: str, rules_t
     return clean_json_text(response.text)
 
 def ai_recommend_shifts(summary_rows, api_key: str, shift_hours: float, max_load: int):
-    """將去識別化後的每週空檔與負荷摘要送給 Gemini，產生排班建議"""
     client = genai.Client(api_key=api_key)
     prompt = (
         f"你是一位協助台灣大學生平衡課業與兼職的排班顧問。使用者預計每次排班約 {shift_hours} 小時，"
@@ -218,20 +251,13 @@ with st.sidebar:
     )
 
     if img_mode == "代號式班表（依姓名與規則）":
-        target_name = st.text_input("輸入你在班表上的姓名", value="小明")
+        saved = load_settings()
+        target_name = st.text_input("輸入你在班表上的姓名", value=saved["target_name"])
         week_hint = st.text_input("要匯入哪一週 / 日期區間", value="第 1 週（或例如 12/14-12/20）")
-        default_rules = (
-            "A: 08:00-16:30\n"
-            "A2: 09:30-18:00\n"
-            "A6: 09:00-17:30\n"
-            "A7: 10:00-18:30\n"
-            "B: 13:30-22:00\n"
-            "C: 14:00-22:30\n"
-            "G: 18:00-22:00\n"
-            "M2: 12:00-20:30\n"
-            "休/例/特/國0: 休假（跳過）"
-        )
-        rules_text = st.text_area("輸入班別代碼規則（可自行修改）", value=default_rules, height=180)
+        rules_text = st.text_area("輸入班別代碼規則（可自行修改）", value=saved["rules_text"], height=180)
+        if st.button("💾 儲存我的姓名與排班規則", use_container_width=True):
+            save_settings(target_name.strip(), rules_text)
+            st.success("已自動儲存！下次不用重打。")
 
     uploaded_img = st.file_uploader("上傳課表 / 班表截圖", type=["png", "jpg", "jpeg"])
 
@@ -247,6 +273,7 @@ with st.sidebar:
                 with st.spinner("Gemini 正在讀取圖片並轉換時間..."):
                     try:
                         if img_mode == "代號式班表（依姓名與規則）":
+                            save_settings(target_name.strip(), rules_text)
                             parsed = parse_roster_image(img, api_key, target_name.strip(), rules_text, week_hint.strip())
                         else:
                             parsed = parse_schedule_image(img, api_key)
@@ -424,7 +451,6 @@ else:
             else:
                 with st.spinner("AI 正在評估你的課表空檔、隔日早八與身體負荷..."):
                     try:
-                        # 幫每筆資料加上「模擬排班後的預估分數」再送給 AI
                         for row in ai_summary_payload:
                             sim_h = row["目前總活動時數"] + want_hours
                             row["模擬排班後預估負荷分數"] = load_score(sim_h, max(want_hours, 4.0), sleep, energy, carry)

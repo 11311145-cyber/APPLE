@@ -21,11 +21,14 @@ def fmt_min(m):
     m = int(m) % 1440
     return f"{m // 60:02d}:{m % 60:02d}"
 
-def find_rest_slots(day_events, start_hour=8, end_hour=23, buf=30, min_rest=60):
+def find_free_slots(day_events, start_hour=8, end_hour=23, buf=30, min_dur=60):
     busy = []
     for _, row in day_events.iterrows():
-        s, e = span(row["開始"], row["結束"], overnight=False)
-        busy.append((max(start_hour * 60, s - buf), min(end_hour * 60, e + buf)))
+        try:
+            s, e = span(row["開始"], row["結束"], overnight=False)
+            busy.append((max(start_hour * 60, s - buf), min(end_hour * 60, e + buf)))
+        except Exception:
+            continue
     busy.sort()
 
     merged = []
@@ -35,15 +38,15 @@ def find_rest_slots(day_events, start_hour=8, end_hour=23, buf=30, min_rest=60):
         else:
             merged[-1][1] = max(merged[-1][1], e)
 
-    rests = []
+    free = []
     cur = start_hour * 60
     for s, e in merged:
-        if s - cur >= min_rest:
-            rests.append((cur, s, s - cur))
+        if s - cur >= min_dur:
+            free.append((cur, s, s - cur))
         cur = max(cur, e)
-    if end_hour * 60 - cur >= min_rest:
-        rests.append((cur, end_hour * 60, end_hour * 60 - cur))
-    return rests
+    if end_hour * 60 - cur >= min_dur:
+        free.append((cur, end_hour * 60, end_hour * 60 - cur))
+    return free
 
 def clean_json_text(text: str):
     raw = text.strip()
@@ -97,6 +100,27 @@ def parse_roster_image(img: Image.Image, api_key: str, target_name: str, rules_t
         config=types.GenerateContentConfig(temperature=0.1)
     )
     return clean_json_text(response.text)
+
+def ai_recommend_shifts(summary_rows, api_key: str, shift_hours: float, max_load: int):
+    """將去識別化後的每週空檔與負荷摘要送給 Gemini，產生排班建議"""
+    client = genai.Client(api_key=api_key)
+    prompt = (
+        f"你是一位協助台灣大學生平衡課業與兼職的排班顧問。使用者預計每次排班約 {shift_hours} 小時，"
+        f"且希望單日身體負荷分數不超過 {max_load} 分（滿分 100，≥ 75 為紅燈過載）。\n"
+        "以下是去識別化後的每週課表與目前負荷分析數據：\n"
+        f"{json.dumps(summary_rows, ensure_ascii=False, indent=2)}\n\n"
+        "請用繁體中文回答，提供：\n"
+        "1. **最適合排班的日子（前 3 名）**：列出具體星期、建議排班時段（必須落在可用空檔內）、預估加上班後的負荷評估。\n"
+        "2. **不建議排班 / 建議劃休日**：說明原因（例如隔天有早八、課太滿、或排班後會爆紅燈）。\n"
+        "3. **一句貼心的體力提醒**。\n"
+        "請條列清晰、簡短好讀。"
+    )
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.3)
+    )
+    return response.text.strip()
 
 def has_real_overlap(matches):
     for i in range(len(matches)):
@@ -176,6 +200,8 @@ default_rows = [
 
 if "schedule" not in st.session_state:
     st.session_state.schedule = default_rows.copy()
+if "ai_shift_advice" not in st.session_state:
+    st.session_state.ai_shift_advice = ""
 
 st.title("早八救星：血條告急警報器")
 st.caption("大專生課業、兼職與精力動態平衡決策助手｜團隊：早八不睡覺")
@@ -281,18 +307,28 @@ with st.sidebar:
     carry = 0.15 if st.checkbox("觸發跨日疲勞加成 (+15%)", value=True) else 0.0
 
 df = pd.DataFrame(st.session_state.schedule)
-tab0, tab1, tab2, tab3 = st.tabs(["每週課表 / 班表", "精力血條與衝突預警", "自動排休息時間", "管理我的行程"])
+tab0, tab1, tab2, tab3, tab4 = st.tabs([
+    "每週課表 / 班表",
+    "AI 推薦可排班日與身體負荷表",
+    "精力血條與衝突預警",
+    "自動排休息時間",
+    "管理我的行程"
+])
 
 if df.empty:
     st.info("目前行程表是空的，請從左側上傳圖片或使用選單新增！")
 else:
-    present_days = [d for d in days_order if d in df["星期"].unique()]
     day_scores = {}
     conflicts = []
+    body_load_rows = []
+    ai_summary_payload = []
 
-    for d in present_days:
+    for i_idx, d in enumerate(days_order):
         sub = df[df["星期"] == d].reset_index(drop=True)
         total_min, max_run, spans = 0, 0, []
+        class_h, work_h, hw_h = 0.0, 0.0, 0.0
+        has_morning_8 = False
+
         for _, r in sub.iterrows():
             try:
                 s, e = span(r["開始"], r["結束"])
@@ -300,6 +336,14 @@ else:
                 total_min += dur
                 max_run = max(max_run, dur)
                 spans.append((s, e, r["名稱"]))
+                if r["類型"] == "上課":
+                    class_h += dur / 60
+                    if s <= 9 * 60:
+                        has_morning_8 = True
+                elif r["類型"] == "兼職":
+                    work_h += dur / 60
+                else:
+                    hw_h += dur / 60
             except Exception:
                 continue
 
@@ -309,7 +353,48 @@ else:
                 if ov > 0:
                     conflicts.append(f"**{d}**：`{spans[i][2]}` 與 `{spans[j][2]}` 重疊 **{ov} 分鐘**")
 
-        day_scores[d] = load_score(total_min / 60, max_run / 60, sleep, energy, carry)
+        sc = load_score(total_min / 60, max_run / 60, sleep, energy, carry)
+        day_scores[d] = sc
+
+        free_slots = find_free_slots(sub, start_hour=8, end_hour=23, buf=buf_min, min_dur=120)
+        free_text = "、".join([f"{fmt_min(fs)}–{fmt_min(fe)}" for fs, fe, _ in free_slots]) if free_slots else "無連續 ≥2hr 空檔"
+
+        next_day = days_order[(i_idx + 1) % 7]
+        next_sub = df[(df["星期"] == next_day) & (df["類型"] == "上課")]
+        next_has_early = any(span(r["開始"], r["結束"])[0] <= 9 * 60 for _, r in next_sub.iterrows())
+
+        if sc >= 75:
+            status = "🔴 紅燈過載"
+            action = "建議休假 / 拆分作業"
+        elif sc >= 55:
+            status = "🟡 黃燈偏累"
+            action = "適合短班或休息"
+        else:
+            status = "🟢 綠燈充裕"
+            action = "適合排班"
+
+        body_load_rows.append({
+            "星期": d,
+            "上課(hr)": round(class_h, 1),
+            "兼職(hr)": round(work_h, 1),
+            "作業(hr)": round(hw_h, 1),
+            "總活動(hr)": round(total_min / 60, 1),
+            "身體負荷分數": sc,
+            "狀態": status,
+            "隔天有早八": "是" if next_has_early else "否",
+            "可用排班空檔": free_text,
+            "建議": action,
+        })
+
+        ai_summary_payload.append({
+            "星期": d,
+            "目前總活動時數": round(total_min / 60, 1),
+            "目前負荷分數": sc,
+            "隔天是否有早八": next_has_early,
+            "可用排班空檔(已扣通勤緩衝)": free_text,
+        })
+
+    present_days = [d for d in days_order if d in df["星期"].unique()]
 
     with tab0:
         st.subheader("每週上課與上班時間表")
@@ -317,6 +402,44 @@ else:
         st.markdown(build_timetable_html(df, start_hour=8, end_hour=23), unsafe_allow_html=True)
 
     with tab1:
+        st.subheader("每週身體負荷表（含可排班空檔與隔日早八風險）")
+        load_df = pd.DataFrame(body_load_rows)
+        st.dataframe(load_df, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("AI 推薦可排班日")
+        c_s1, c_s2, c_s3 = st.columns([1, 1, 1.2])
+        with c_s1:
+            want_hours = st.number_input("預計單次上班時數 (小時)", 2.0, 10.0, 4.0, 0.5)
+        with c_s2:
+            max_load = st.slider("可接受的最高身體負荷分數", 50, 90, 74, 1)
+        with c_s3:
+            st.write("")
+            st.write("")
+            ask_ai = st.button("AI 產生最佳排班建議", type="primary", use_container_width=True)
+
+        if ask_ai:
+            if not api_key:
+                st.error("請先在左側邊欄或 Streamlit Secrets 設定 GEMINI_API_KEY！")
+            else:
+                with st.spinner("AI 正在評估你的課表空檔、隔日早八與身體負荷..."):
+                    try:
+                        # 幫每筆資料加上「模擬排班後的預估分數」再送給 AI
+                        for row in ai_summary_payload:
+                            sim_h = row["目前總活動時數"] + want_hours
+                            row["模擬排班後預估負荷分數"] = load_score(sim_h, max(want_hours, 4.0), sleep, energy, carry)
+                        st.session_state.ai_shift_advice = ai_recommend_shifts(
+                            ai_summary_payload, api_key, want_hours, max_load
+                        )
+                    except Exception as e:
+                        st.error(f"AI 分析失敗：{e}")
+
+        if st.session_state.ai_shift_advice:
+            st.info(st.session_state.ai_shift_advice)
+        else:
+            st.caption("上傳課表或調整行程後，點擊上方按鈕即可由 Gemini 依據身體負荷表推薦最適合排班的日子。")
+
+    with tab2:
         col1, col2 = st.columns([1, 1.3])
         with col1:
             st.subheader("衝突與紅燈警報")
@@ -346,12 +469,12 @@ else:
             )
             st.plotly_chart(fig, use_container_width=True)
 
-    with tab2:
+    with tab3:
         st.subheader(f"系統自動建議之休息空檔（已保留前後 {buf_min} 分鐘通勤緩衝）")
         min_rest = st.slider("最短可安排休息時間 (分鐘)", 30, 180, 60, 15)
         for d in present_days:
             sub = df[df["星期"] == d]
-            rests = find_rest_slots(sub, start_hour=8, end_hour=23, buf=buf_min, min_rest=min_rest)
+            rests = find_free_slots(sub, start_hour=8, end_hour=23, buf=buf_min, min_dur=min_rest)
             with st.expander(f"{d}（負荷 {day_scores[d]} 分｜找到 {len(rests)} 個建議休息時段）", expanded=True):
                 if rests:
                     for rs, re, dur in rests:
@@ -360,7 +483,7 @@ else:
                 else:
                     st.write("這天行程排太滿，找不到足夠的連續休息空檔！")
 
-    with tab3:
+    with tab4:
         st.subheader("目前已加入的行程")
         for idx, row in df.iterrows():
             c_info, c_del = st.columns([5, 1])
